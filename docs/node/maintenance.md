@@ -63,6 +63,7 @@ await q.start({
   cancelledRetentionSecs: 7 * 86400, // pass -1 to keep forever
   batchRetentionSecs:     7 * 86400, // finalized eddyq_batches rows
   leaderLeaseSecs:        30,
+  maintenance:            true,      // false: never run for maintenance leader
   fetchPollIntervalMs:    1_000,     // ignored unless poll-only
 });
 ```
@@ -72,5 +73,6 @@ When to touch them:
 - **High throughput (millions of completed jobs/day)** — drop `completedRetentionSecs` to a few hours so cleanup keeps up.
 - **Long handlers (jobs that legitimately run > 60s)** — raise `staleAfterMs` past your worst-case duration so the sweeper doesn't reclaim live jobs. Raise `heartbeatIntervalMs` proportionally.
 - **Many replicas (50+ pods)** — raise `sweepIntervalMs` so you're not hammering the sweep query from every pod.
+- **A consumer that should leave maintenance to another fleet** (for example a worker in another language serving one queue) — set `maintenance: false`. It still fetches, runs and heartbeats its own jobs, but never runs for the maintenance leader, so it never sweeps, schedules or cleans up. In Rust: `QueueBuilder::maintenance(false)`. At least one process sharing the database must keep maintenance on.
 
 In NestJS, pass the same object as `tuning` on `EddyqModule.forRoot({ ... })`.

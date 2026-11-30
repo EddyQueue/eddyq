@@ -62,6 +62,12 @@ pub struct QueueConfig {
     /// Leader election lease duration in seconds. The elected leader refreshes
     /// its lease every `leader_lease_secs / 3` seconds. Default: 30.
     pub leader_lease_secs: u64,
+    /// When `false`, this process never runs for the maintenance leader role, so
+    /// it never runs the stale sweep, the cron scheduler or retention cleanup.
+    /// It still fetches, runs and heartbeats its own jobs. Use it for a
+    /// consumer that should leave maintenance to another fleet (for example a
+    /// worker in another language serving one queue). Default: `true`.
+    pub maintenance: bool,
     /// Backstop timeout for a handler on a queue that sets none of its own.
     /// A queue's `default_timeout_ms` still wins where it is set. Default: 6h.
     ///
@@ -107,6 +113,7 @@ impl Default for QueueConfig {
             batch_retention_count: None,
             poll_only: false,
             leader_lease_secs: 30,
+            maintenance: true,
             default_job_timeout: Some(Duration::from_secs(6 * 60 * 60)), // 6h
         }
     }
@@ -297,6 +304,12 @@ impl<B: Backend> QueueBuilder<B> {
 
     pub fn leader_lease_secs(mut self, s: u64) -> Self {
         self.config.leader_lease_secs = s;
+        self
+    }
+
+    /// See [`QueueConfig::maintenance`].
+    pub fn maintenance(mut self, enabled: bool) -> Self {
+        self.config.maintenance = enabled;
         self
     }
 

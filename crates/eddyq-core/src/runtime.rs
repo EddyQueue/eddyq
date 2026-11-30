@@ -566,6 +566,12 @@ async fn leader_loop<B: Backend>(
     config: QueueConfig,
     shutdown: CancellationToken,
 ) {
+    if !config.maintenance {
+        // Never a candidate: is_leader stays false, so the sweeper, scheduler
+        // and cleanup loops idle, and there is nothing to resign on shutdown.
+        info!(%worker_id, "eddyq maintenance disabled; not running for leader");
+        return;
+    }
     info!(%worker_id, "eddyq leader loop started");
     let refresh_interval =
         Duration::from_secs(config.leader_lease_secs / 3).max(Duration::from_secs(5));

@@ -114,6 +114,7 @@ fn fast_config() -> QueueConfig {
         batch_retention_count: None,
         poll_only: false,
         leader_lease_secs: 30,
+        maintenance: true,
         ..Default::default()
     }
 }
@@ -4302,6 +4303,47 @@ async fn interval_schedule_fires_repeatedly(pool: PgPool) {
         "interval row has no cron_expr"
     );
     assert_eq!(schedules[0].interval_ms, Some(200));
+}
+
+#[sqlx::test(migrations = "./migrations")]
+async fn maintenance_disabled_runs_jobs_but_never_leads(pool: PgPool) {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let queue = Queue::builder(pool.clone())
+        .register::<Count, _>(CountWorker {
+            counter: counter.clone(),
+        })
+        .config(fast_config())
+        .maintenance(false)
+        .build();
+
+    // A schedule only the maintenance leader fires.
+    queue
+        .add_interval_schedule("tick", Duration::from_millis(100), &Count { n: 0 })
+        .await
+        .unwrap();
+    queue.start().unwrap();
+
+    // Its own jobs still run.
+    queue.enqueue(&Count { n: 1 }).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while counter.load(Ordering::SeqCst) < 1 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("an enqueued job runs with maintenance disabled");
+
+    // Long enough for several scheduler ticks had this process been leader.
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    queue.shutdown().await.unwrap();
+
+    assert_eq!(
+        counter.load(Ordering::SeqCst),
+        1,
+        "no schedule fired: this process never became the maintenance leader"
+    );
+    let schedules = eddyq_core::schedule::list_schedules(&pool).await.unwrap();
+    assert!(schedules[0].last_run_at.is_none(), "schedule never ran");
 }
 
 #[sqlx::test(migrations = "./migrations")]
