@@ -1338,6 +1338,7 @@ async fn leader_cleanup_loop_drains_completed_zset() {
             cancelled_retention: None,
             batch_retention: None,
             leader_lease_secs: 5,
+            maintenance: true,
             ..QueueConfig::default()
         })
         .build();

@@ -317,6 +317,11 @@ pub struct StartOptions {
     /// Default 30.
     pub leader_lease_secs: Option<u32>,
 
+    /// When `false`, this worker never runs for the maintenance leader role
+    /// (stale sweep, cron scheduler, retention cleanup); it still runs and
+    /// heartbeats its own jobs. Default true.
+    pub maintenance: Option<bool>,
+
     /// Fetch poll interval in poll-only mode (no LISTEN/NOTIFY).
     /// Default 1_000 (1s). Ignored when LISTEN is enabled.
     pub fetch_poll_interval_ms: Option<u32>,
@@ -1107,6 +1112,9 @@ impl Queue {
             }
             if let Some(s) = o.leader_lease_secs {
                 builder = builder.leader_lease_secs(u64::from(s));
+            }
+            if let Some(m) = o.maintenance {
+                builder = builder.maintenance(m);
             }
             if let Some(ms) = o.fetch_poll_interval_ms {
                 builder = builder.fetch_poll_interval(Duration::from_millis(u64::from(ms)));
@@ -3422,6 +3430,7 @@ fn clone_start_options(o: &StartOptions) -> StartOptions {
         cancelled_retention_count: o.cancelled_retention_count,
         batch_retention_count: o.batch_retention_count,
         leader_lease_secs: o.leader_lease_secs,
+        maintenance: o.maintenance,
         fetch_poll_interval_ms: o.fetch_poll_interval_ms,
         default_job_timeout_ms: o.default_job_timeout_ms,
         scheduler_interval_ms: o.scheduler_interval_ms,
