@@ -379,8 +379,9 @@ async fn force_under_load_loses_nothing(pool: PgPool) {
 #[sqlx::test(migrations = "./migrations")]
 async fn a_large_batch_size_does_not_over_claim(pool: PgPool) {
     let seen = Arc::new(Seen::default());
+    let worker = ProbeWorker::new(&seen);
     let queue = Queue::builder(pool.clone())
-        .register::<Probe, _>(ProbeWorker::new(&seen))
+        .register::<Probe, _>(worker.clone())
         .config(QueueConfig {
             fetch_batch_size: 100,
             ..config(2)
@@ -390,7 +391,222 @@ async fn a_large_batch_size_does_not_over_claim(pool: PgPool) {
         queue.enqueue(&Probe { n, ms: 400 }).await.unwrap();
     }
     queue.start().unwrap();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    assert_eq!(states(&pool).await.get("running").copied(), Some(2));
+    // Wait for the condition, not a fixed time: on a loaded machine the first
+    // claim can take longer than any fixed sleep.
+    let running = || async { states(&pool).await.get("running").copied().unwrap_or(0) };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while running().await < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both workers should start a job");
+    // Then never more claimed than the two workers can run, across at least one
+    // round of jobs finishing and the fetcher claiming again.
+    let until = tokio::time::Instant::now() + Duration::from_millis(1_000);
+    while tokio::time::Instant::now() < until {
+        let now = running().await;
+        assert!(now <= 2, "{now} jobs claimed by 2 workers");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(worker.peak.load(Ordering::SeqCst) <= 2);
+    assert!(
+        seen.runs.lock().unwrap().len() > 2,
+        "the fetcher kept claiming"
+    );
     queue.shutdown_with(ShutdownMode::Force).await.unwrap();
+}
+
+async fn stalls_by_id(pool: &PgPool) -> HashMap<i64, (String, i32, i32)> {
+    sqlx::query_as::<_, (i64, String, i32, i32)>(
+        "SELECT id, state, stalled_count, attempt FROM eddyq_jobs",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|(id, state, stalled, attempt)| (id, (state, stalled, attempt)))
+    .collect()
+}
+
+/// A job claimed but never started goes back without a stall: a stop it never
+/// ran in must not fail a job that already stalled once. Deterministic, at the
+/// backend: claim, then release.
+#[sqlx::test(migrations = "./migrations")]
+async fn an_unstarted_job_goes_back_without_a_stall(pool: PgPool) {
+    use eddyq_core::fetch::{claim_batch, reclaim_in_flight, release_unstarted};
+
+    let q = Queue::builder(pool.clone())
+        .register::<Probe, _>(ProbeWorker::new(&Arc::default()))
+        .build();
+    for n in 0..3 {
+        q.enqueue(&Probe { n, ms: 0 }).await.unwrap();
+    }
+    // Every job already stalled once and has no stall budget left.
+    sqlx::query("UPDATE eddyq_jobs SET stalled_count = 1, max_stalled_count = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let kinds = vec!["probe".to_string()];
+    let queues = vec!["default".to_string()];
+    // Enqueue stamps the due time from this clock, so a row can be a moment
+    // ahead of the database's; claim until all three are taken.
+    let worker_id = uuid::Uuid::new_v4();
+    let mut ids: Vec<i64> = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while ids.len() < 3 {
+            let claimed = claim_batch(&pool, worker_id, 10, &kinds, &queues)
+                .await
+                .unwrap();
+            ids.extend(claimed.iter().map(|j| j.id));
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("all three are claimed");
+    ids.sort_unstable();
+
+    assert_eq!(release_unstarted(&pool, &ids[..2]).await.unwrap(), 2);
+    // Releasing twice is a no-op: only running rows move.
+    assert_eq!(release_unstarted(&pool, &ids[..2]).await.unwrap(), 0);
+    // A job that ran is reclaimed with a stall, which exhausts its budget.
+    assert_eq!(reclaim_in_flight(&pool, &ids[2..]).await.unwrap(), 1);
+
+    let rows = stalls_by_id(&pool).await;
+    for id in &ids[..2] {
+        assert_eq!(rows[id], ("pending".to_string(), 1, 0), "job {id}");
+    }
+    assert_eq!(rows[&ids[2]].0, "failed");
+    assert_eq!(rows[&ids[2]].1, 2);
+    let running: i32 =
+        sqlx::query_scalar("SELECT COALESCE(SUM(running_count), 0)::int FROM eddyq_queues")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(running, 0, "the queue's running count comes back");
+
+    // The released jobs still run.
+    q.start().unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while states(&pool).await.get("completed").copied().unwrap_or(0) < 2 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("released jobs complete");
+    q.shutdown().await.unwrap();
+}
+
+/// Deploy-style drains under load, each stopping with jobs claimed but not yet
+/// taken by a worker: no drain counts a stall, so jobs that already stalled once
+/// (no budget left) are never failed, and none is left running.
+#[sqlx::test(migrations = "./migrations")]
+async fn drains_never_count_a_stall(pool: PgPool) {
+    const JOBS: u64 = 300;
+    let seen = Arc::new(Seen::default());
+    let setup = Queue::builder(pool.clone())
+        .register::<Probe, _>(ProbeWorker::new(&seen))
+        .build();
+    for n in 0..JOBS {
+        setup.enqueue(&Probe { n, ms: n % 3 }).await.unwrap();
+    }
+    sqlx::query("UPDATE eddyq_jobs SET stalled_count = 1, max_stalled_count = 1")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    for round in 0..40u64 {
+        let q = Queue::builder(pool.clone())
+            .register::<Probe, _>(ProbeWorker::new(&seen))
+            .config(config(8))
+            .build();
+        q.start().unwrap();
+        tokio::time::sleep(Duration::from_millis(15 + round % 7 * 5)).await;
+        q.shutdown().await.unwrap();
+        let s = states(&pool).await;
+        assert_eq!(s.get("running").copied().unwrap_or(0), 0, "round {round}");
+        assert_eq!(s.get("failed").copied().unwrap_or(0), 0, "round {round}");
+        if s.get("pending").copied().unwrap_or(0) == 0 {
+            break;
+        }
+    }
+    let last = Queue::builder(pool.clone())
+        .register::<Probe, _>(ProbeWorker::new(&seen))
+        .config(config(8))
+        .build();
+    last.start().unwrap();
+    wait_all_finished(&pool, Duration::from_secs(30)).await;
+    last.shutdown().await.unwrap();
+
+    assert_eq!(
+        stalled_total(&pool).await,
+        JOBS as i64,
+        "no stall was counted"
+    );
+    let runs = seen.runs.lock().unwrap().clone();
+    assert_eq!(runs.len() as u64, JOBS);
+    assert!(
+        runs.values().all(|count| *count == 1),
+        "drain repeats nothing"
+    );
+}
+
+/// A forced stop counts a stall only for jobs a worker actually started.
+#[sqlx::test(migrations = "./migrations")]
+async fn force_counts_a_stall_only_for_started_jobs(pool: PgPool) {
+    const JOBS: u64 = 200;
+    let seen = Arc::new(Seen::default());
+    let setup = Queue::builder(pool.clone())
+        .register::<Probe, _>(ProbeWorker::new(&seen))
+        .build();
+    for n in 0..JOBS {
+        setup.enqueue(&Probe { n, ms: 20 }).await.unwrap();
+    }
+    // Budget for every round below, so a stall is visible rather than failing the job.
+    sqlx::query("UPDATE eddyq_jobs SET max_stalled_count = 100")
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let n_of: HashMap<i64, i64> =
+        sqlx::query_as::<_, (i64, i64)>("SELECT id, (payload->>'n')::bigint FROM eddyq_jobs")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .collect();
+
+    for round in 0..10u64 {
+        let before = stalls_by_id(&pool).await;
+        let runs_before = seen.runs.lock().unwrap().clone();
+        let q = Queue::builder(pool.clone())
+            .register::<Probe, _>(ProbeWorker::new(&seen))
+            .config(config(8))
+            .build();
+        q.start().unwrap();
+        tokio::time::sleep(Duration::from_millis(30 + round * 7)).await;
+        q.shutdown_with(ShutdownMode::Force).await.unwrap();
+
+        let after = stalls_by_id(&pool).await;
+        let runs_after = seen.runs.lock().unwrap().clone();
+        assert_eq!(
+            states(&pool).await.get("running").copied().unwrap_or(0),
+            0,
+            "round {round}"
+        );
+        for (id, (state, stalled, _)) in &after {
+            let was = before[id].1;
+            if *stalled > was {
+                assert_eq!(state, "pending", "round {round}, job {id}");
+                let n = u64::try_from(n_of[id]).unwrap();
+                let ran = runs_after.get(&n).copied().unwrap_or(0)
+                    > runs_before.get(&n).copied().unwrap_or(0);
+                assert!(ran, "round {round}: job {id} stalled but never started");
+            }
+        }
+        if after.values().all(|(s, _, _)| s == "completed") {
+            break;
+        }
+    }
 }

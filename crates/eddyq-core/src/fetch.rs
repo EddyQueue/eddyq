@@ -1305,6 +1305,62 @@ pub async fn reclaim_in_flight(pool: &PgPool, ids: &[JobId]) -> Result<u64> {
     Ok(u64::try_from(recovered).unwrap_or(0))
 }
 
+/// Return jobs this process claimed but never started to `pending`, without
+/// counting a stall: nothing ran, so nothing stalled. Used by a stop for the
+/// jobs still waiting for a worker. Undoes the claim's attempt increment and
+/// the running counters, as `reclaim_in_flight` does. Returns the rows moved.
+pub async fn release_unstarted(pool: &PgPool, ids: &[JobId]) -> Result<u64> {
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let (released,): (i64,) = sqlx::query_as(
+        r#"
+        WITH released AS (
+            UPDATE eddyq_jobs
+               SET state        = 'pending',
+                   attempt      = GREATEST(attempt - 1, 0),
+                   heartbeat_at = NULL,
+                   worker_id    = NULL
+             WHERE state = 'running'
+               AND id = ANY($1)
+         RETURNING group_key, queue
+        ),
+        group_decrements AS (
+            SELECT group_key AS key, COUNT(*)::int AS delta
+              FROM released
+             WHERE group_key IS NOT NULL
+          GROUP BY group_key
+        ),
+        queue_decrements AS (
+            SELECT queue AS name, COUNT(*)::int AS delta
+              FROM released
+          GROUP BY queue
+        ),
+        _drop_groups AS (
+            UPDATE eddyq_groups g
+               SET running_count = GREATEST(g.running_count - d.delta, 0),
+                   updated_at    = NOW()
+              FROM group_decrements d
+             WHERE g.key = d.key
+            RETURNING g.key
+        ),
+        _drop_queues AS (
+            UPDATE eddyq_queues q
+               SET running_count = GREATEST(q.running_count - d.delta, 0),
+                   updated_at    = NOW()
+              FROM queue_decrements d
+             WHERE q.name = d.name
+            RETURNING q.name
+        )
+        SELECT (SELECT COUNT(*) FROM released)::bigint
+        "#,
+    )
+    .bind(ids)
+    .fetch_one(pool)
+    .await?;
+    Ok(u64::try_from(released).unwrap_or(0))
+}
+
 /// Mark a job as failed permanently (no more retries) or schedule it for a retry
 /// at `retry_at`. When `retry_at` is `Some`, the job goes back to `pending` with
 /// `scheduled_at = retry_at`, so the fetcher skips it until that time. In both

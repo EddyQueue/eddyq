@@ -192,6 +192,10 @@ impl Backend for PgBackend {
         fetch::reclaim_in_flight(&self.pool, ids).await
     }
 
+    async fn release_unstarted(&self, ids: &[JobId]) -> Result<u64> {
+        fetch::release_unstarted(&self.pool, ids).await
+    }
+
     fn spawn_wakeup_listener(
         self: Arc<Self>,
         wakeup: Arc<Notify>,

@@ -141,6 +141,15 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// number of rows actually moved back to `pending`.
     async fn reclaim_in_flight(&self, ids: &[JobId]) -> Result<u64>;
 
+    /// Return jobs this process claimed but never handed to a handler to
+    /// `pending` WITHOUT counting a stall (nothing ran): used by a stop for
+    /// the jobs still waiting for a worker. Returns the rows moved. The
+    /// default counts a stall, as `reclaim_in_flight` does; the bundled
+    /// backends override it.
+    async fn release_unstarted(&self, ids: &[JobId]) -> Result<u64> {
+        self.reclaim_in_flight(ids).await
+    }
+
     /// Optional listener task that pings `wakeup` whenever fresh work might
     /// be available. Postgres uses LISTEN/NOTIFY; Redis uses pubsub.
     /// Returning `None` is fine — the fetcher falls back to polling on the

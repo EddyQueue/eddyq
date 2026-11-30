@@ -73,10 +73,14 @@ struct WorkerSlots {
     /// One permit per worker not running a job. The fetcher claims only this many.
     idle: Arc<Semaphore>,
     in_flight: InFlightJobs,
+    /// The subset of `in_flight` a worker has taken. The rest never ran, so a
+    /// stop returns them without counting a stall.
+    started: InFlightJobs,
 }
 
 pub(crate) struct RuntimeHandles {
-    pub fetcher: JoinHandle<()>,
+    /// None once `stop_fetcher` has awaited it.
+    pub fetcher: Option<JoinHandle<()>>,
     pub workers: Vec<JoinHandle<()>>,
     pub sweeper: JoinHandle<()>,
     pub scheduler: JoinHandle<()>,
@@ -87,13 +91,17 @@ pub(crate) struct RuntimeHandles {
     /// Snapshot read-source for force-shutdown reclaim. Owned here so it
     /// stays alive as long as the runtime is running.
     pub in_flight: InFlightJobs,
+    /// The subset of `in_flight` a worker has taken; the rest never started.
+    pub started: InFlightJobs,
 }
 
 impl RuntimeHandles {
     /// Abort every spawned task without awaiting. Used by force/abandon
     /// shutdown — Tokio drops the futures on next yield.
     pub fn abort_all(&self) {
-        self.fetcher.abort();
+        if let Some(h) = self.fetcher.as_ref() {
+            h.abort();
+        }
         for h in &self.workers {
             h.abort();
         }
@@ -112,7 +120,9 @@ impl RuntimeHandles {
     /// to forcibly abort the runtime if the await exceeds a deadline.
     pub fn abort_handle_list(&self) -> Vec<tokio::task::AbortHandle> {
         let mut v = Vec::with_capacity(7 + self.workers.len());
-        v.push(self.fetcher.abort_handle());
+        if let Some(h) = self.fetcher.as_ref() {
+            v.push(h.abort_handle());
+        }
         v.push(self.sweeper.abort_handle());
         v.push(self.scheduler.abort_handle());
         v.push(self.cleanup.abort_handle());
@@ -125,6 +135,25 @@ impl RuntimeHandles {
             v.push(h.abort_handle());
         }
         v
+    }
+
+    /// Waits for the fetcher to exit after the shutdown token fired, so no
+    /// claim lands after this returns: a claim already sent to the database
+    /// completes and records its jobs in `in_flight` before the fetcher sees
+    /// the token. Bounded by `limit` (a claim stuck on the database); past it
+    /// the fetcher is aborted and a claim it may still commit is left to the
+    /// stale sweep.
+    pub async fn stop_fetcher(&mut self, limit: std::time::Duration) {
+        let Some(mut fetcher) = self.fetcher.take() else {
+            return;
+        };
+        if tokio::time::timeout(limit, &mut fetcher).await.is_err() {
+            fetcher.abort();
+            warn!(
+                limit_ms = limit.as_millis() as u64,
+                "fetcher did not stop in time; aborted (a claim in progress is left to the stale sweep)"
+            );
+        }
     }
 }
 
@@ -141,9 +170,11 @@ pub(crate) fn start<B: Backend>(
 
     // Shared in-flight job set for batch heartbeats.
     let in_flight: InFlightJobs = Arc::new(std::sync::Mutex::new(HashSet::new()));
+    let started: InFlightJobs = Arc::new(std::sync::Mutex::new(HashSet::new()));
     let slots = WorkerSlots {
         idle: Arc::new(Semaphore::new(config.worker_concurrency)),
         in_flight: in_flight.clone(),
+        started: started.clone(),
     };
 
     // Leader election state.
@@ -223,7 +254,7 @@ pub(crate) fn start<B: Backend>(
     };
 
     RuntimeHandles {
-        fetcher,
+        fetcher: Some(fetcher),
         workers,
         sweeper,
         scheduler,
@@ -232,6 +263,7 @@ pub(crate) fn start<B: Backend>(
         heartbeat,
         leader,
         in_flight,
+        started,
     }
 }
 
@@ -307,22 +339,34 @@ async fn fetch_loop<B: Backend>(
         };
 
         let got = claimed.len();
+        // Every claimed job is recorded before any is handed over: heartbeating
+        // from the claim leaves no gap before a worker takes it, and a stop that
+        // waits for this loop to exit finds all of them in `in_flight`.
+        {
+            let mut set = slots.in_flight.lock().expect("in_flight lock poisoned");
+            for job in &claimed {
+                set.insert(job.id);
+            }
+        }
         for job in claimed {
             slots
                 .idle
                 .try_acquire()
                 .expect("claimed no more jobs than idle workers")
                 .forget();
-            // Heartbeating from the claim leaves no gap before a worker takes it.
-            slots
-                .in_flight
-                .lock()
-                .expect("in_flight lock poisoned")
-                .insert(job.id);
-            if tx.send(job).await.is_err() {
-                debug!("worker channel closed, fetcher exiting");
-                return;
+            // Workers stop receiving once the token fires: a job not handed over
+            // stays in `in_flight` for the stop to return to the queue.
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => break,
+                sent = tx.send(job) => if sent.is_err() {
+                    debug!("worker channel closed, fetcher exiting");
+                    return;
+                },
             }
+        }
+        if shutdown.is_cancelled() {
+            break;
         }
 
         // A full batch signals a deep backlog — re-fetch immediately instead
@@ -378,6 +422,7 @@ async fn worker_loop<B: Backend>(
     let WorkerSlots {
         idle: idle_workers,
         in_flight,
+        started,
     } = slots;
     let worker_id = Uuid::new_v4();
     info!(worker = n, %worker_id, "eddyq worker started");
@@ -393,6 +438,10 @@ async fn worker_loop<B: Backend>(
         };
 
         let Some(mut job) = job else { break };
+        started
+            .lock()
+            .expect("started lock poisoned")
+            .insert(job.id);
         // Back on every path out of this iteration, so a slot cannot leak.
         let _idle_again = IdleOnDrop(&idle_workers);
 
@@ -416,16 +465,13 @@ async fn worker_loop<B: Backend>(
                     ..Default::default()
                 }
                 .as_error_entry();
-                {
-                    let mut set = in_flight.lock().expect("in_flight lock poisoned");
-                    set.remove(&job.id);
-                }
                 if let Err(db_err) = backend
                     .mark_failed(job.id, job.worker_id, entry, None)
                     .await
                 {
                     error!(?db_err, "failed to mark unknown-kind job as failed");
                 }
+                finished(&in_flight, &started, job.id);
                 continue;
             }
         };
@@ -450,12 +496,9 @@ async fn worker_loop<B: Backend>(
             None => caught_fut.await,
         };
 
-        // Remove from in-flight set on all exit paths.
-        {
-            let mut set = in_flight.lock().expect("in_flight lock poisoned");
-            set.remove(&job.id);
-        }
-
+        // The job stays in the in-flight set until its outcome is recorded: a
+        // force stop that aborts this worker mid-write must find the row in
+        // its snapshot and return it (reclaim skips rows no longer running).
         match result {
             Ok(Ok(value)) => {
                 let stored = match value {
@@ -511,9 +554,20 @@ async fn worker_loop<B: Backend>(
                 }
             }
         }
+        finished(&in_flight, &started, job.id);
     }
 
     info!(worker = n, "eddyq worker stopped");
+}
+
+/// Forgets a job once it is recorded as finished, never before: a stop that
+/// reads `in_flight` must see every job whose row may still be running.
+fn finished(in_flight: &InFlightJobs, started: &InFlightJobs, id: i64) {
+    in_flight
+        .lock()
+        .expect("in_flight lock poisoned")
+        .remove(&id);
+    started.lock().expect("started lock poisoned").remove(&id);
 }
 
 /// Marks a worker idle again when its job is finished, whichever way it finished.
@@ -803,7 +857,9 @@ fn retry_schedule(
 }
 
 pub(crate) async fn await_all(handles: RuntimeHandles) {
-    let _ = handles.fetcher.await;
+    if let Some(h) = handles.fetcher {
+        let _ = h.await;
+    }
     for h in handles.workers {
         let _ = h.await;
     }

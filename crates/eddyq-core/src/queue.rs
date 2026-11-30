@@ -683,30 +683,39 @@ impl<B: Backend> Queue<B> {
             }
         };
         shutdown.cancel();
+        let started = tokio::time::Instant::now();
+        let mut handles = handles;
+        // No claim may land after the snapshot below.
+        handles.stop_fetcher(grace.min(FETCHER_STOP_LIMIT)).await;
+        let grace = grace.saturating_sub(started.elapsed());
+        let in_flight = handles.in_flight.clone();
+        let started_jobs = handles.started.clone();
 
-        // Snapshot in-flight rows + abort handles BEFORE awaiting. Dropping
-        // a JoinHandle does NOT abort the underlying task; the AbortHandles
-        // are the only way to actually stop the runtime once `await_all` is
-        // dropped on timeout.
-        let in_flight_snapshot: Vec<crate::JobId> = handles
-            .in_flight
-            .lock()
-            .expect("in_flight lock poisoned")
-            .iter()
-            .copied()
-            .collect();
+        // Keep the abort handles BEFORE awaiting. Dropping a JoinHandle does
+        // NOT abort the underlying task; the AbortHandles are the only way to
+        // actually stop the runtime once `await_all` is dropped on timeout.
         let abort_handles = handles.abort_handle_list();
 
         match tokio::time::timeout(grace, runtime::await_all(handles)).await {
             Ok(()) => {
-                info!("eddyq queue stopped (drain, clean)");
+                // Every worker finished its job, so what is left never started.
+                let (_, leftover) = split_in_flight(&in_flight, &started_jobs);
+                self.release(&leftover, "drain").await;
+                info!(
+                    returned = leftover.len(),
+                    "eddyq queue stopped (drain, clean)"
+                );
                 Ok(DrainOutcome::Clean)
             }
             Err(_) => {
                 for h in abort_handles {
                     h.abort();
                 }
-                let reclaimed = match self.backend.reclaim_in_flight(&in_flight_snapshot).await {
+                // Jobs no worker took go back without a stall; only the ones
+                // that ran count one.
+                let (started, unstarted) = split_in_flight(&in_flight, &started_jobs);
+                let released = self.release(&unstarted, "drain escalation").await;
+                let reclaimed = match self.backend.reclaim_in_flight(&started).await {
                     Ok(n) => n,
                     Err(e) => {
                         warn!(?e, "reclaim_in_flight failed during drain escalation");
@@ -715,11 +724,30 @@ impl<B: Backend> Queue<B> {
                 };
                 warn!(
                     grace_ms = grace.as_millis() as u64,
-                    snapshotted = in_flight_snapshot.len(),
+                    started = started.len(),
                     reclaimed,
+                    released,
                     "drain timed out, escalated to force"
                 );
                 Ok(DrainOutcome::Escalated { reclaimed })
+            }
+        }
+    }
+
+    /// Returns claimed jobs no worker started to the queue without counting
+    /// a stall (best effort: what is left is recovered by the stale sweep).
+    async fn release(&self, ids: &[crate::JobId], how: &str) -> u64 {
+        if ids.is_empty() {
+            return 0;
+        }
+        match self.backend.release_unstarted(ids).await {
+            Ok(n) => n,
+            Err(e) => {
+                warn!(
+                    ?e,
+                    how, "returning unstarted jobs failed; the stale sweep recovers them"
+                );
+                0
             }
         }
     }
@@ -740,26 +768,34 @@ impl<B: Backend> Queue<B> {
         // workers, sweeper, etc.) all check this and exit on next loop iter.
         // Handlers that captured the AbortSignal also see this fire.
         shutdown.cancel();
+        let mut handles = handles;
+        if !matches!(mode, ShutdownMode::Abandon) {
+            // No claim may land after the jobs to return are collected: a claim
+            // already sent to the database completes and is recorded first.
+            handles.stop_fetcher(FETCHER_STOP_LIMIT).await;
+        }
 
         match mode {
             ShutdownMode::Drain => {
+                let in_flight = handles.in_flight.clone();
+                let started = handles.started.clone();
                 crate::runtime::await_all(handles).await;
-                info!("eddyq queue stopped (drain)");
+                // Every worker finished its job, so what is left was claimed
+                // but never started: back to the queue now, without a stall,
+                // rather than waiting for the stale sweep.
+                let (_, leftover) = split_in_flight(&in_flight, &started);
+                self.release(&leftover, "drain").await;
+                info!(returned = leftover.len(), "eddyq queue stopped (drain)");
             }
             ShutdownMode::Force => {
-                // Snapshot the in-flight set BEFORE we abort the workers, so
-                // we don't miss jobs the worker was about to mark done.
-                // Reclaim is filtered by `state = 'running'` so any rows the
-                // workers manage to finalize between snapshot and reclaim are
-                // safely skipped.
-                let ids: Vec<crate::JobId> = handles
-                    .in_flight
-                    .lock()
-                    .expect("in_flight lock poisoned")
-                    .iter()
-                    .copied()
-                    .collect();
                 handles.abort_all();
+                // The fetcher has stopped, so every claimed job is in
+                // `in_flight` until its row is finalized. Jobs no worker took
+                // go back without a stall; only the ones that ran count one.
+                // Both calls touch only rows still `running`, so a job a worker
+                // finalizes meanwhile is skipped.
+                let (ids, unstarted) = split_in_flight(&handles.in_flight, &handles.started);
+                let released = self.release(&unstarted, "force").await;
                 let reclaimed = match self.backend.reclaim_in_flight(&ids).await {
                     Ok(n) => n,
                     Err(e) => {
@@ -773,8 +809,8 @@ impl<B: Backend> Queue<B> {
                 };
                 drop(handles);
                 info!(
-                    snapshotted = ids.len(),
-                    reclaimed, "eddyq queue stopped (force)"
+                    started = ids.len(),
+                    reclaimed, released, "eddyq queue stopped (force)"
                 );
             }
             ShutdownMode::Abandon => {
@@ -834,12 +870,28 @@ pub enum ShutdownMode {
     Abandon,
 }
 
+/// How long a stop waits for the fetcher to finish a claim already sent to
+/// the database before aborting it.
+const FETCHER_STOP_LIMIT: Duration = Duration::from_secs(10);
+
+/// The claimed jobs left in the channel once the workers have stopped.
+/// Splits this process's claimed jobs into (started by a worker, never started).
+fn split_in_flight(
+    in_flight: &crate::runtime::InFlightJobs,
+    started: &crate::runtime::InFlightJobs,
+) -> (Vec<crate::JobId>, Vec<crate::JobId>) {
+    let claimed = in_flight.lock().expect("in_flight lock poisoned");
+    let started = started.lock().expect("started lock poisoned");
+    claimed.iter().copied().partition(|id| started.contains(id))
+}
+
 /// Result of a bounded-drain shutdown ([`Queue::shutdown_drain_bounded`]).
 /// Reports whether the runtime drained cleanly inside the grace window or
 /// whether the call escalated to a force reclaim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrainOutcome {
-    /// All runtime tasks finished within the grace window. No rows reclaimed.
+    /// All runtime tasks finished within the grace window. Only jobs claimed
+    /// but never started were returned to the queue.
     Clean,
     /// Drain hit the grace ceiling. Runtime tasks were aborted and `reclaimed`
     /// rows were force-returned to `pending` (or `failed` if their stall budget

@@ -23,6 +23,7 @@ pub const FN_FAIL: &str = "eddyq_fail";
 pub const FN_SWEEP_STALE: &str = "eddyq_sweep_stale";
 pub const FN_PROMOTE_DELAYED: &str = "eddyq_promote_delayed";
 pub const FN_RECLAIM_IN_FLIGHT: &str = "eddyq_reclaim_in_flight";
+pub const FN_RELEASE_UNSTARTED: &str = "eddyq_release_unstarted";
 pub const FN_CANCEL: &str = "eddyq_cancel";
 pub const FN_LEADER_TRY: &str = "eddyq_leader_try";
 pub const FN_LEADER_RESIGN: &str = "eddyq_leader_resign";
