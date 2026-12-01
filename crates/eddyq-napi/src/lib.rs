@@ -322,6 +322,13 @@ pub struct StartOptions {
     /// heartbeats its own jobs. Default true.
     pub maintenance: Option<bool>,
 
+    /// When `true`, jobs this worker completes are deleted instead of kept as
+    /// `completed` rows (no stored result). Postgres only: it has no per-job
+    /// `removeOnComplete`, and its retention cleanup is global across queues.
+    /// Failed and cancelled jobs are kept as usual. Redis ignores this and
+    /// honors each job's `removeOnComplete`. Default false.
+    pub delete_on_complete: Option<bool>,
+
     /// Fetch poll interval in poll-only mode (no LISTEN/NOTIFY).
     /// Default 1_000 (1s). Ignored when LISTEN is enabled.
     pub fetch_poll_interval_ms: Option<u32>,
@@ -1115,6 +1122,9 @@ impl Queue {
             }
             if let Some(m) = o.maintenance {
                 builder = builder.maintenance(m);
+            }
+            if let Some(d) = o.delete_on_complete {
+                builder = builder.delete_on_complete(d);
             }
             if let Some(ms) = o.fetch_poll_interval_ms {
                 builder = builder.fetch_poll_interval(Duration::from_millis(u64::from(ms)));
@@ -3431,6 +3441,7 @@ fn clone_start_options(o: &StartOptions) -> StartOptions {
         batch_retention_count: o.batch_retention_count,
         leader_lease_secs: o.leader_lease_secs,
         maintenance: o.maintenance,
+        delete_on_complete: o.delete_on_complete,
         fetch_poll_interval_ms: o.fetch_poll_interval_ms,
         default_job_timeout_ms: o.default_job_timeout_ms,
         scheduler_interval_ms: o.scheduler_interval_ms,

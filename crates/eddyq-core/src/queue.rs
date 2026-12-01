@@ -134,6 +134,13 @@ impl QueueBuilder<PgBackend> {
     pub fn new(pool: PgPool) -> Self {
         Self::with_backend(PgBackend::new(pool))
     }
+
+    /// Delete jobs this consumer completes instead of keeping `completed`
+    /// rows; see [`PgBackend::delete_on_complete`]. Default `false`.
+    pub fn delete_on_complete(mut self, enabled: bool) -> Self {
+        self.backend = self.backend.delete_on_complete(enabled);
+        self
+    }
 }
 
 impl<B: Backend> QueueBuilder<B> {
