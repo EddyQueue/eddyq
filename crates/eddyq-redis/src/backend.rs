@@ -1444,6 +1444,35 @@ impl Backend for RedisBackend {
         Ok(value_to_u64(value))
     }
 
+    async fn release_unstarted(&self, ids: &[JobId]) -> eddyq_core::Result<u64> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.conn_clone();
+        let prefix = self.prefix.clone();
+        let now_ms = self.now_ms().to_string();
+        let id_strs: Vec<String> = ids.iter().map(|i| i.to_string()).collect();
+
+        let value: redis::Value = with_retry(&mut conn, |mut c| {
+            let prefix = prefix.clone();
+            let now_ms = now_ms.clone();
+            let id_strs = id_strs.clone();
+            async move {
+                let mut cmd = redis::cmd("FCALL");
+                cmd.arg(FN_RELEASE_UNSTARTED)
+                    .arg(1)
+                    .arg(&prefix)
+                    .arg(&now_ms);
+                for id in &id_strs {
+                    cmd.arg(id);
+                }
+                cmd.query_async(&mut c).await
+            }
+        })
+        .await?;
+        Ok(value_to_u64(value))
+    }
+
     // -------- delayed promotion (called via schedule_tick on Redis) -------
 
     async fn schedule_tick(&self) -> eddyq_core::Result<usize> {

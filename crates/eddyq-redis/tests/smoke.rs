@@ -3017,3 +3017,95 @@ async fn claim_carries_queue_timeout() {
 
     flush_line(&url, &line).await;
 }
+
+/// `release_unstarted` on Redis: a job claimed but never started goes back to
+/// wait without a stall, so a job that already stalled once (no budget left)
+/// is not failed by a stop it never ran in. Releasing twice is a no-op.
+#[tokio::test]
+async fn release_unstarted_returns_without_a_stall() {
+    use eddyq_core::EnqueueOptions;
+    use eddyq_core::backend::Backend;
+    let Some(url) = redis_url() else {
+        eprintln!("skipping: REDIS_URL not set");
+        return;
+    };
+    let line = fresh_line("release");
+    flush_line(&url, &line).await;
+
+    let counter = Arc::new(AtomicUsize::new(0));
+    let queue = build_queue(&url, &line, counter.clone()).await;
+    let opts = EnqueueOptions {
+        max_attempts: Some(1),
+        max_stalled_count: Some(1),
+        ..Default::default()
+    };
+    let id = match queue.enqueue_with(&Count { n: 8 }, opts).await.unwrap() {
+        eddyq_core::EnqueueResult::Inserted(id) => id,
+        other => panic!("expected Inserted, got {:?}", other),
+    };
+
+    let client = redis::Client::open(url.clone()).unwrap();
+    let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+    let prefix = format!("{{{}}}", line);
+    let job_key = format!("{}:job:{}", prefix, id);
+    let wait_key = format!("{}:wait:default", prefix);
+    let active_key = format!("{}:active", prefix);
+
+    // Claimed (running, in active) after one earlier stall.
+    let _: redis::Value = redis::cmd("ZREM")
+        .arg(&wait_key)
+        .arg(id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: redis::Value = redis::cmd("ZADD")
+        .arg(&active_key)
+        .arg(0_i64)
+        .arg(id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: redis::Value = redis::cmd("HSET")
+        .arg(&job_key)
+        .arg("state")
+        .arg("running")
+        .arg("attempt")
+        .arg("1")
+        .arg("stalled_count")
+        .arg("1")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let backend = queue.backend().as_ref();
+    assert_eq!(backend.release_unstarted(&[id]).await.unwrap(), 1);
+    assert_eq!(backend.release_unstarted(&[id]).await.unwrap(), 0);
+
+    let fields: Vec<String> = redis::cmd("HMGET")
+        .arg(&job_key)
+        .arg("state")
+        .arg("stalled_count")
+        .arg("attempt")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(fields[0], "pending");
+    assert_eq!(fields[1], "1", "no stall counted");
+    assert_eq!(fields[2], "0", "attempt undone");
+    let in_wait: Option<f64> = redis::cmd("ZSCORE")
+        .arg(&wait_key)
+        .arg(id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(in_wait.is_some(), "back in wait");
+    let in_active: Option<f64> = redis::cmd("ZSCORE")
+        .arg(&active_key)
+        .arg(id)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    assert!(in_active.is_none(), "out of active");
+
+    flush_line(&url, &line).await;
+}

@@ -1033,6 +1033,50 @@ local function fn_reclaim_in_flight(keys, args)
 end
 
 -- ====================================================================
+-- eddyq_release_unstarted
+--
+-- Jobs this process claimed but never started go back to wait without a
+-- stall (nothing ran): attempt undone, locks cleared, running sets left.
+-- ARGV: now_ms, then job ids
+-- Returns: count of jobs moved active -> wait
+-- ====================================================================
+local function fn_release_unstarted(keys, args)
+  local prefix = keys[1]
+  local now_ms = tonumber(args[1])
+  local count = 0
+  for i = 2, #args do
+    local id = args[i]
+    local state = redis.call('HGET', jobkey(prefix, id), 'state')
+    if state == 'running' then
+      local fields = redis.call('HMGET', jobkey(prefix, id),
+        'priority', 'queue', 'group_key', 'attempt')
+      local priority = tonumber(fields[1]) or 0
+      local queue = fields[2]
+      local gkey = fields[3]
+      local attempt = tonumber(fields[4]) or 0
+
+      redis.call('ZREM', activekey(prefix), id)
+      if gkey and gkey ~= '' then
+        redis.call('ZREM', grouprunkey(prefix, gkey), id)
+      end
+      if queue and queue ~= '' then
+        redis.call('ZREM', nqrunkey(prefix, queue), id)
+      end
+      redis.call('HSET', jobkey(prefix, id),
+        'state', 'pending',
+        'attempt', math.max(attempt - 1, 0),
+        'locked_by', '', 'locked_at', 0)
+      redis.call('ZADD', waitkey(prefix, queue), wait_score(priority, now_ms), id)
+      count = count + 1
+    end
+  end
+  if count > 0 then
+    redis.call('PUBLISH', wakeupchan(prefix), tostring(count))
+  end
+  return count
+end
+
+-- ====================================================================
 -- eddyq_cancel
 --
 -- ARGV: id, now_ms
@@ -1916,6 +1960,7 @@ redis.register_function('eddyq_fail',             fn_fail)
 redis.register_function('eddyq_sweep_stale',      fn_sweep_stale)
 redis.register_function('eddyq_promote_delayed',  fn_promote_delayed)
 redis.register_function('eddyq_reclaim_in_flight', fn_reclaim_in_flight)
+redis.register_function('eddyq_release_unstarted', fn_release_unstarted)
 redis.register_function('eddyq_cancel',           fn_cancel)
 redis.register_function('eddyq_leader_try',       fn_leader_try)
 redis.register_function('eddyq_leader_resign',    fn_leader_resign)
