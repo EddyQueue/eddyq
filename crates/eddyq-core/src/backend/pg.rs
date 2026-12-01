@@ -37,11 +37,32 @@ use crate::{
 #[derive(Debug, Clone)]
 pub struct PgBackend {
     pool: PgPool,
+    /// Delete a job's row when it completes instead of keeping it as
+    /// `completed`. See [`PgBackend::delete_on_complete`].
+    delete_on_complete: bool,
 }
 
 impl PgBackend {
     pub fn new(pool: PgPool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            delete_on_complete: false,
+        }
+    }
+
+    /// When `true`, jobs this backend completes are deleted instead of being
+    /// kept as `completed` rows until the leader's retention cleanup reaps
+    /// them. The counter decrements and batch bookkeeping are exactly those of
+    /// the normal completion; failed and cancelled jobs are kept as usual.
+    ///
+    /// Postgres has no per-job `removeOnComplete` (that rule is Redis-only),
+    /// and its retention is global across queues, so this is how a consumer
+    /// of a high-volume queue keeps its finished rows out of the table: set
+    /// it on the consumer of that queue. It applies to every job this
+    /// consumer completes, whichever queue it came from.
+    pub fn delete_on_complete(mut self, enabled: bool) -> Self {
+        self.delete_on_complete = enabled;
+        self
     }
 
     /// Direct access to the underlying pool. Escape hatch for advanced uses
@@ -159,7 +180,11 @@ impl Backend for PgBackend {
         worker_id: Uuid,
         result: Option<serde_json::Value>,
     ) -> Result<()> {
-        fetch::mark_completed(&self.pool, id, worker_id, result).await
+        if self.delete_on_complete {
+            fetch::mark_completed_deleting(&self.pool, id, worker_id).await
+        } else {
+            fetch::mark_completed(&self.pool, id, worker_id, result).await
+        }
     }
 
     async fn mark_failed(

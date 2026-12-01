@@ -961,6 +961,38 @@ pub async fn mark_completed(
     .bind(result)
     .fetch_optional(&mut *tx)
     .await?;
+    settle_completed(tx, row).await
+}
+
+/// [`mark_completed`] for a consumer built with
+/// `PgBackend::delete_on_complete(true)`: the row is deleted rather than kept
+/// as `completed` (so its result is not stored), under the same
+/// `state = 'running' AND worker_id` gate, with the same counter decrements
+/// and batch settlement in the same transaction.
+pub async fn mark_completed_deleting(pool: &PgPool, id: JobId, worker_id: Uuid) -> Result<()> {
+    let mut tx = pool.begin().await?;
+    let row: Option<(Option<String>, String, Option<i64>)> = sqlx::query_as(
+        r#"
+        DELETE FROM eddyq_jobs
+         WHERE id = $1
+           AND state = 'running'
+           AND worker_id = $2
+     RETURNING group_key, queue, batch_id
+        "#,
+    )
+    .bind(id)
+    .bind(worker_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    settle_completed(tx, row).await
+}
+
+/// The bookkeeping of a completion, after the row left `running`: give back
+/// the group and queue slots and settle the batch, then commit.
+async fn settle_completed(
+    mut tx: sqlx::Transaction<'_, sqlx::Postgres>,
+    row: Option<(Option<String>, String, Option<i64>)>,
+) -> Result<()> {
     if let Some((group_key, queue, batch_id)) = row {
         if let Some(g) = group_key {
             sqlx::query(
